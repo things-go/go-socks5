@@ -9,6 +9,8 @@ import (
 	"log"
 	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -760,4 +762,204 @@ func TestNoSupportedAuth_Server(t *testing.T) {
 	require.Nil(t, ctx)
 
 	assert.Equal(t, []byte{statute.VersionSocks5, statute.MethodNoAcceptable}, rsp.Bytes())
+}
+
+// startServer serves srv on an ephemeral loopback port and returns its address.
+func startServer(t *testing.T, srv *Server) string {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
+	require.NoError(t, err)
+	t.Cleanup(func() { l.Close() }) // nolint: errcheck
+	go srv.Serve(l)                 // nolint: errcheck
+	return l.Addr().String()
+}
+
+// startUDPEcho answers every datagram with "pong" and returns its address.
+func startUDPEcho(t *testing.T) *net.UDPAddr {
+	t.Helper()
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	t.Cleanup(func() { conn.Close() }) // nolint: errcheck
+	go func() {
+		buf := make([]byte, 2048)
+		for {
+			_, remote, err := conn.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			conn.WriteTo([]byte("pong"), remote) // nolint: errcheck
+		}
+	}()
+	return conn.LocalAddr().(*net.UDPAddr)
+}
+
+// associate opens a no-auth UDP ASSOCIATE and returns the control connection
+// and the relay address.
+func associate(t *testing.T, proxyAddr string) (net.Conn, *net.UDPAddr) {
+	t.Helper()
+	ctrl, err := net.Dial("tcp", proxyAddr) // nolint: noctx
+	require.NoError(t, err)
+	t.Cleanup(func() { ctrl.Close() }) // nolint: errcheck
+
+	req := statute.Request{
+		Version: statute.VersionSocks5,
+		Command: statute.CommandAssociate,
+		DstAddr: statute.AddrSpec{IP: net.IPv4zero, AddrType: statute.ATYPIPv4},
+	}
+	_, err = ctrl.Write(append([]byte{statute.VersionSocks5, 1, statute.MethodNoAuth}, req.Bytes()...))
+	require.NoError(t, err)
+
+	method := make([]byte, 2)
+	_, err = io.ReadFull(ctrl, method)
+	require.NoError(t, err)
+	rep, err := statute.ParseReply(ctrl)
+	require.NoError(t, err)
+	require.Equal(t, statute.RepSuccess, rep.Response)
+	return ctrl, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: rep.BndAddr.Port}
+}
+
+// exchange sends payload to dst through the relay and returns the reply data.
+func exchange(t *testing.T, client *net.UDPConn, relay *net.UDPAddr, dst string) ([]byte, error) {
+	t.Helper()
+	pk, err := statute.NewDatagram(dst, []byte("ping"))
+	require.NoError(t, err)
+	_, err = client.WriteTo(pk.Bytes(), relay)
+	require.NoError(t, err)
+
+	client.SetReadDeadline(time.Now().Add(2 * time.Second)) // nolint: errcheck
+	buf := make([]byte, 2048)
+	n, err := client.Read(buf)
+	if err != nil {
+		return nil, err
+	}
+	reply, err := statute.ParseDatagram(buf[:n])
+	require.NoError(t, err)
+	return reply.Data, nil
+}
+
+// failingConn is an outbound connection whose writes always fail.
+type failingConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *failingConn) Read([]byte) (int, error) {
+	<-c.closed
+	return 0, net.ErrClosed
+}
+func (c *failingConn) Write([]byte) (int, error)        { return 0, errors.New("unreachable") }
+func (c *failingConn) Close() error                     { c.once.Do(func() { close(c.closed) }); return nil }
+func (c *failingConn) LocalAddr() net.Addr              { return &net.UDPAddr{} }
+func (c *failingConn) RemoteAddr() net.Addr             { return &net.UDPAddr{} }
+func (c *failingConn) SetDeadline(time.Time) error      { return nil }
+func (c *failingConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *failingConn) SetWriteDeadline(time.Time) error { return nil }
+
+func TestSOCKS5_Associate_FailedDestinationKeepsAssociation(t *testing.T) {
+	echo := startUDPEcho(t)
+	const unreachable = "127.0.0.1:9"
+	srv := NewServer(WithDial(func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == unreachable {
+			return &failingConn{closed: make(chan struct{})}, nil
+		}
+		var d net.Dialer
+		return d.DialContext(ctx, network, addr)
+	}))
+	_, relay := associate(t, startServer(t, srv))
+
+	client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer client.Close() // nolint: errcheck
+
+	pk, err := statute.NewDatagram(unreachable, []byte("ping"))
+	require.NoError(t, err)
+	_, err = client.WriteTo(pk.Bytes(), relay)
+	require.NoError(t, err)
+
+	reply, err := exchange(t, client, relay, echo.String())
+	require.NoError(t, err, "the association ended after one destination failed")
+	require.Equal(t, []byte("pong"), reply)
+}
+
+func TestSOCKS5_Associate_IdleTimeout(t *testing.T) {
+	echo := startUDPEcho(t)
+	var dials int32
+	srv := NewServer(
+		WithUDPIdleTimeout(100*time.Millisecond),
+		WithDial(func(ctx context.Context, network, addr string) (net.Conn, error) {
+			atomic.AddInt32(&dials, 1)
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		}),
+	)
+	_, relay := associate(t, startServer(t, srv))
+
+	client, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	require.NoError(t, err)
+	defer client.Close() // nolint: errcheck
+
+	reply, err := exchange(t, client, relay, echo.String())
+	require.NoError(t, err)
+	require.Equal(t, []byte("pong"), reply)
+	require.EqualValues(t, 1, atomic.LoadInt32(&dials))
+
+	// The idle session is closed, and the next datagram opens a new one.
+	time.Sleep(400 * time.Millisecond)
+	reply, err = exchange(t, client, relay, echo.String())
+	require.NoError(t, err)
+	require.Equal(t, []byte("pong"), reply)
+	require.EqualValues(t, 2, atomic.LoadInt32(&dials))
+}
+
+func TestSOCKS5_Connect_HalfCloseTimeout(t *testing.T) {
+	// The target reads until the client half-closes, then never closes its side.
+	target, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
+	require.NoError(t, err)
+	defer target.Close() // nolint: errcheck
+	held := make(chan net.Conn, 1)
+	go func() {
+		conn, err := target.Accept()
+		if err != nil {
+			return
+		}
+		io.Copy(io.Discard, conn) // nolint: errcheck
+		held <- conn
+	}()
+	defer func() {
+		select {
+		case conn := <-held:
+			conn.Close() // nolint: errcheck
+		default:
+		}
+	}()
+
+	srv := NewServer(WithConnectHalfCloseTimeout(200 * time.Millisecond))
+	conn, err := net.Dial("tcp", startServer(t, srv)) // nolint: noctx
+	require.NoError(t, err)
+	defer conn.Close() // nolint: errcheck
+
+	targetAddr := target.Addr().(*net.TCPAddr)
+	req := statute.Request{
+		Version: statute.VersionSocks5,
+		Command: statute.CommandConnect,
+		DstAddr: statute.AddrSpec{IP: targetAddr.IP, Port: targetAddr.Port, AddrType: statute.ATYPIPv4},
+	}
+	_, err = conn.Write(append([]byte{statute.VersionSocks5, 1, statute.MethodNoAuth}, req.Bytes()...))
+	require.NoError(t, err)
+	method := make([]byte, 2)
+	_, err = io.ReadFull(conn, method)
+	require.NoError(t, err)
+	rep, err := statute.ParseReply(conn)
+	require.NoError(t, err)
+	require.Equal(t, statute.RepSuccess, rep.Response)
+
+	_, err = conn.Write([]byte("hello"))
+	require.NoError(t, err)
+	require.NoError(t, conn.(*net.TCPConn).CloseWrite())
+
+	// The proxy gives up on the silent target and closes the client connection.
+	conn.SetReadDeadline(time.Now().Add(3 * time.Second)) // nolint: errcheck
+	_, err = io.Copy(io.Discard, conn)
+	var netErr net.Error
+	require.False(t, errors.As(err, &netErr) && netErr.Timeout(), "the session was still open after 3 s")
 }

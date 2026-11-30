@@ -8,6 +8,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/things-go/go-socks5/statute"
 )
@@ -164,6 +165,14 @@ func (sf *Server) handleConnect(ctx context.Context, writer io.Writer, request *
 			// return from this function closes target (and conn).
 			return e
 		}
+		if i == 0 && sf.connectHalfCloseTimeout > 0 {
+			// One direction is done; bound the wait for the other.
+			deadline := time.Now().Add(sf.connectHalfCloseTimeout)
+			target.SetDeadline(deadline) // nolint: errcheck
+			if conn, ok := writer.(interface{ SetDeadline(time.Time) error }); ok {
+				conn.SetDeadline(deadline) // nolint: errcheck
+			}
+		}
 	}
 	return nil
 }
@@ -273,16 +282,21 @@ func (sf *Server) handleAssociate(ctx context.Context, writer io.Writer, request
 				sf.goFunc(func() {
 					bufPool := sf.bufferPool.Get()
 					defer func() {
+						deleteConn(&conns, connKey, targetNew)
 						targetNew.Close() // nolint: errcheck
-						conns.Delete(connKey)
 						sf.bufferPool.Put(bufPool)
 					}()
 
 					for {
 						buf := bufPool[:cap(bufPool)]
+						if sf.udpIdleTimeout > 0 {
+							targetNew.SetReadDeadline(time.Now().Add(sf.udpIdleTimeout)) // nolint: errcheck
+						}
 						n, err := targetNew.Read(buf)
 						if err != nil {
-							if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) {
+							var netErr net.Error
+							if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) ||
+								(errors.As(err, &netErr) && netErr.Timeout()) {
 								return
 							}
 							sf.logger.Errorf("read data from remote %s failed, %v", addrString(targetNew.RemoteAddr()), err)
@@ -301,8 +315,11 @@ func (sf *Server) handleAssociate(ctx context.Context, writer io.Writer, request
 					}
 				})
 				if _, err := targetNew.Write(pk.Data); err != nil {
+					// One failed destination must not end the association.
 					sf.logger.Errorf("write data to remote server %s failed, %v", addrString(targetNew.RemoteAddr()), err)
-					return
+					deleteConn(&conns, connKey, targetNew)
+					targetNew.Close() // nolint: errcheck
+					continue
 				}
 			} else {
 				conn, ok := target.(net.Conn)
@@ -311,8 +328,13 @@ func (sf *Server) handleAssociate(ctx context.Context, writer io.Writer, request
 					return
 				}
 				if _, err := conn.Write(pk.Data); err != nil {
+					// One failed destination (for example one closed by the idle
+					// timeout) must not end the association; the next datagram
+					// to it opens a new session.
 					sf.logger.Errorf("write data to remote server %s failed, %v", addrString(conn.RemoteAddr()), err)
-					return
+					deleteConn(&conns, connKey, conn)
+					conn.Close() // nolint: errcheck
+					continue
 				}
 			}
 		}
@@ -391,4 +413,14 @@ func (sf *Server) Proxy(dst io.Writer, src io.Reader) error {
 		tcpConn.CloseWrite() //nolint: errcheck
 	}
 	return err
+}
+
+// deleteConn removes key from conns only while it still maps to conn, so a
+// finished session cannot remove a newer session to the same destination. The
+// associate loop stores a key only when it is absent, so Load then Delete is
+// safe here.
+func deleteConn(conns *sync.Map, key string, conn net.Conn) {
+	if v, ok := conns.Load(key); ok && v == conn {
+		conns.Delete(key)
+	}
 }
