@@ -4,12 +4,33 @@ import (
 	"context"
 	"io"
 	"net"
+	"time"
 
 	"github.com/things-go/go-socks5/bufferpool"
 )
 
 // Option user's option
 type Option func(s *Server)
+
+// WithConnectHalfCloseTimeout bounds how long a CONNECT session waits for the
+// other direction after one direction has finished. Without it, a peer that
+// never closes its side keeps the session, its goroutines and its buffers
+// forever. Zero, the default, waits without a limit.
+func WithConnectHalfCloseTimeout(timeout time.Duration) Option {
+	return func(s *Server) {
+		s.connectHalfCloseTimeout = timeout
+	}
+}
+
+// WithUDPIdleTimeout closes the ASSOCIATE session to one destination after it
+// has sent nothing back for this long. The next datagram to that destination
+// opens a new session. Zero, the default, keeps every session until the
+// association ends.
+func WithUDPIdleTimeout(timeout time.Duration) Option {
+	return func(s *Server) {
+		s.udpIdleTimeout = timeout
+	}
+}
 
 // WithBufferPool can be provided to implement custom buffer pool
 // By default, buffer pool use size is 32k
