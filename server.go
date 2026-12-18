@@ -9,6 +9,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"time"
 
 	"github.com/things-go/go-socks5/bufferpool"
 	"github.com/things-go/go-socks5/statute"
@@ -53,6 +54,12 @@ type Server struct {
 	dial func(ctx context.Context, network, addr string) (net.Conn, error)
 	// Optional function for dialing out with the access of request detail.
 	dialWithRequest func(ctx context.Context, network, addr string, request *Request) (net.Conn, error)
+	// connectHalfCloseTimeout, when positive, bounds how long a CONNECT
+	// session waits for the other direction after one direction finished.
+	connectHalfCloseTimeout time.Duration
+	// udpIdleTimeout, when positive, closes an ASSOCIATE session to one
+	// destination after this long without a datagram from it.
+	udpIdleTimeout time.Duration
 	// buffer pool
 	bufferPool bufferpool.BufPool
 	// goroutine pool
