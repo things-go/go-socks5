@@ -2,11 +2,14 @@ package socks5
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -134,4 +137,77 @@ func TestRequest_Connect_RuleFail(t *testing.T) {
 		statute.ATYPIPv4, 0, 0, 0, 0, 0, 0,
 	}
 	require.Equal(t, expected, out)
+}
+
+func TestRequest_Associate_IPv6ReplyHeader(t *testing.T) {
+	// Two local UDP sockets stand in for the IPv6 hosts, so no IPv6 network is needed.
+	first := netip.MustParseAddrPort("[2001:db8::1]:53")
+	second := netip.MustParseAddrPort("[2001:db8::2]:53")
+	hosts := make(map[string]net.PacketConn)
+	for _, addr := range []netip.AddrPort{first, second} {
+		pc, err := net.ListenPacket("udp", "127.0.0.1:0") // nolint: noctx
+		require.NoError(t, err)
+		defer pc.Close() // nolint: errcheck
+		hosts[addr.String()] = pc
+	}
+
+	proxySrv := NewServer(
+		WithLogger(NewLogger(log.New(io.Discard, "", 0))),
+		WithDial(func(_ context.Context, network, addr string) (net.Conn, error) {
+			return net.Dial(network, hosts[addr].LocalAddr().String()) // nolint: noctx
+		}),
+	)
+	l, err := net.Listen("tcp", "127.0.0.1:0") // nolint: noctx
+	require.NoError(t, err)
+	defer l.Close() // nolint: errcheck
+
+	go proxySrv.Serve(l) // nolint: errcheck
+
+	conn, err := net.Dial("tcp", l.Addr().String()) // nolint: noctx
+	require.NoError(t, err)
+	defer conn.Close() // nolint: errcheck
+	_, err = conn.Write([]byte{
+		statute.VersionSocks5, 1, statute.MethodNoAuth,
+		statute.VersionSocks5, statute.CommandAssociate, 0, statute.ATYPIPv4, 0, 0, 0, 0, 0, 0,
+	})
+	require.NoError(t, err)
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+	method := make([]byte, 2)
+	_, err = io.ReadFull(conn, method)
+	require.NoError(t, err)
+	rep, err := statute.ParseReply(conn)
+	require.NoError(t, err)
+	require.Equal(t, statute.RepSuccess, rep.Response)
+
+	client, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: rep.BndAddr.Port})
+	require.NoError(t, err)
+	defer client.Close() // nolint: errcheck
+
+	buf := make([]byte, 1024)
+	receive := func(pc net.PacketConn) ([]byte, net.Addr) {
+		require.NoError(t, pc.SetReadDeadline(time.Now().Add(5*time.Second)))
+		n, from, err := pc.ReadFrom(buf)
+		require.NoError(t, err)
+		return buf[:n], from
+	}
+	send := func(to netip.AddrPort) {
+		da, err := statute.NewDatagram(to.String(), []byte("query"))
+		require.NoError(t, err)
+		_, err = client.Write(da.Bytes())
+		require.NoError(t, err)
+	}
+
+	send(first)
+	_, relay := receive(hosts[first.String()])
+	// The proxy reads the second datagram into the same buffer as the first.
+	send(second)
+	receive(hosts[second.String()])
+
+	_, err = hosts[first.String()].WriteTo([]byte("answer"), relay)
+	require.NoError(t, err)
+	reply, _ := receive(client)
+	da, err := statute.ParseDatagram(reply)
+	require.NoError(t, err)
+	require.Equal(t, net.IP(first.Addr().AsSlice()), da.DstAddr.IP)
+	require.Equal(t, []byte("answer"), da.Data)
 }
