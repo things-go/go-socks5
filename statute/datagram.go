@@ -65,7 +65,8 @@ func ParseDatagram(b []byte) (da Datagram, err error) {
 			return
 		}
 
-		da.DstAddr.IP = b[4 : 4+net.IPv6len]
+		// Copy the address: handleAssociate reuses b for the next datagram.
+		da.DstAddr.IP = append(net.IP(nil), b[4:4+net.IPv6len]...)
 		da.DstAddr.Port = int(binary.BigEndian.Uint16(b[headLen-2:]))
 	case ATYPDomain:
 		addrLen := int(b[4])

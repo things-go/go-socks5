@@ -161,3 +161,15 @@ func TestParseDatagramRoundTripShortPayload(t *testing.T) {
 		}
 	}
 }
+
+func TestParseDatagramIPv6DoesNotAliasInput(t *testing.T) {
+	b := []byte{0, 0, 0, ATYPIPv6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0x1f, 0x90, 1, 2, 3}
+	da, err := ParseDatagram(b)
+	require.NoError(t, err)
+
+	// The caller may reuse b for the next datagram.
+	for i := range b {
+		b[i] = 0xff
+	}
+	require.Equal(t, net.IPv6loopback, da.DstAddr.IP)
+}
