@@ -173,3 +173,12 @@ func TestParseDatagramIPv6DoesNotAliasInput(t *testing.T) {
 	}
 	require.Equal(t, net.IPv6loopback, da.DstAddr.IP)
 }
+
+func TestDatagramBytesEncodesRSV(t *testing.T) {
+	datagram, err := NewDatagram("127.0.0.1:8080", []byte{1, 2, 3})
+	require.NoError(t, err)
+	datagram.RSV = 0x0102
+
+	require.Equal(t, []byte{0x01, 0x02, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90}, datagram.Header())
+	require.Equal(t, []byte{0x01, 0x02, 0, ATYPIPv4, 127, 0, 0, 1, 0x1f, 0x90, 1, 2, 3}, datagram.Bytes())
+}
