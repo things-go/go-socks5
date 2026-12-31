@@ -118,7 +118,7 @@ func (sf *Datagram) values(hasData bool) (bs []byte) {
 		bs = make([]byte, 0, length)
 	}
 
-	bs = append(bs, byte(sf.RSV<<8), byte(sf.RSV), sf.Frag, sf.DstAddr.AddrType)
+	bs = append(bs, byte(sf.RSV>>8), byte(sf.RSV), sf.Frag, sf.DstAddr.AddrType)
 	if sf.DstAddr.AddrType == ATYPDomain {
 		bs = append(bs, byte(len(sf.DstAddr.FQDN)))
 	}
